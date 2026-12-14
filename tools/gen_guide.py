@@ -197,25 +197,155 @@ def _extract_array(src: str, varname: str):
     return None
 
 
+def _read_json(path):
+    """data/*.json 하나를 읽는다(없거나 깨졌으면 None)."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _slim_manifest(src: str):
+    """index.html 의 `var MAN = [...]` — 경량화 뒤 data/*.json 을 어떻게 묶는지 적어 둔 표."""
+    m = re.search(r"var\s+MAN\s*=\s*(\[.*?\]);", src, re.S)
+    if not m:
+        return None
+    try:
+        man = json.loads(m.group(1))
+    except Exception:
+        return None
+    return man if isinstance(man, list) and man else None
+
+
+def _load_slim(repo: Path, src: str) -> dict:
+    """`__SLIM__` 지연 로딩 사이트: MAN 대로 data/*.json 을 조립해 브라우저와 같은 DATA·BUS 를 만든다."""
+    man = _slim_manifest(src)
+    if not man:
+        return {}
+    out = {}
+    for g in man:
+        if not isinstance(g, dict) or not isinstance(g.get("name"), str):
+            continue
+        files = [f for f in (g.get("files") or []) if isinstance(f, list) and len(f) == 2]
+        if not files:
+            continue
+        parts = {}
+        for part, rel in files:
+            v = _read_json(repo / str(rel))
+            if v is not None:
+                parts[str(part)] = v
+        if not parts:
+            continue
+        if len(files) == 1:
+            out[g["name"]] = parts.get(str(files[0][0]))
+        else:
+            # 파일 하나가 비어 있어도 브라우저처럼 자리는 남긴다
+            out[g["name"]] = {str(f[0]): parts.get(str(f[0]), []) for f in files}
+    return out
+
+
+def _scan_array_at(src: str, start: int):
+    """src[start] 가 '[' 일 때 짝이 맞는 배열 리터럴을 읽어 (객체, 끝 위치)를 돌려준다."""
+    depth = 0
+    instr = False
+    esc_ = False
+    for j in range(start, len(src)):
+        c = src[j]
+        if instr:
+            if esc_:
+                esc_ = False
+            elif c == "\\":
+                esc_ = True
+            elif c == '"':
+                instr = False
+            continue
+        if c == '"':
+            instr = True
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(src[start: j + 1]), j + 1
+                except Exception:
+                    return None, j + 1
+    return None, len(src)
+
+
+def _extract_arrays(src: str, varname: str) -> list:
+    """`window.X = [...]` 와 `window.X = (window.X||[]).concat([...])` 두 표기를 모두 읽는다."""
+    out = []
+    for m in re.finditer(re.escape(varname) + r"\s*=\s*", src):
+        j = m.end()
+        while j < len(src):
+            c = src[j]
+            if c == ";":
+                break
+            if c == "[":
+                obj, j = _scan_array_at(src, j)
+                if isinstance(obj, list):
+                    out.append(obj)
+                continue
+            j += 1
+    return out
+
+
+BUS_KEYS = ("city", "city_to", "city_back", "routes", "term", "TERM_ROUTES", "stops",
+            "terminals", "medical", "inter", "BUS")
+
+
+def _extract_js_object(src: str, marker: str):
+    """`const BUS = {...}` 처럼 DATA 밖에 따로 둔 객체 리터럴을 읽는다(없으면 None)."""
+    try:
+        return _extract_object(src, marker)
+    except Exception:
+        return None
+
+
 def load_data(repo: Path) -> dict:
     src = (repo / "index.html").read_text(encoding="utf-8")
-    data = _extract_object(src)
-    # 병의원 데이터가 별도 파일로 분리된 사이트(iksan, jeongeup 등) 병합
+    # 2026-12-14 경량화: index.html 은 `const DATA = __SLIM__.data.DATA;` 만 두고
+    # 실제 자료는 data/*.json 으로 빠졌다. 이때는 MAN 대로 파일을 직접 읽어 DATA 를 만든다.
+    slim_mode = re.search(r"const\s+DATA\s*=\s*__SLIM__", src) is not None
+    data = None if slim_mode else _extract_js_object(src, "const DATA")
+    if not isinstance(data, dict) or not data.get("places"):
+        base = data if isinstance(data, dict) else {}
+        slim = _load_slim(repo, src)
+        inner = slim.get("DATA") if isinstance(slim.get("DATA"), dict) else {}
+        for k, v in inner.items():
+            if v not in (None, "", [], {}) and not base.get(k):
+                base[k] = v
+        for k, v in slim.items():
+            if k in ("DATA", "SITE_DATA"):
+                continue
+            if v not in (None, "", [], {}) and not base.get(k):
+                base[k] = v
+        data = base
+    if not isinstance(data, dict):
+        data = {}
+    # DATA 밖에 둔 버스 자료(`const BUS = {...}`)도 함께 읽는다
+    if not data.get("BUS"):
+        bus_obj = _extract_js_object(src, "const BUS")
+        if isinstance(bus_obj, dict) and any(k in bus_obj for k in BUS_KEYS):
+            data["BUS"] = bus_obj
+    # 병의원 데이터가 별도 파일로 분리된 사이트(iksan, gwangju, jeongeup, yeosu) 병합
     for m in re.finditer(r'<script src="([^"]*data-[^"]+\.js)"', src):
         f = repo / m.group(1)
         if not f.is_file():
             continue
         js = f.read_text(encoding="utf-8")
+        have = {(p.get("n"), p.get("addr")) for p in data.get("places", []) if isinstance(p, dict)}
         for vm in re.finditer(r"window\.([A-Za-z0-9_]+)\s*=", js):
-            arr = _extract_array(js, f"window.{vm.group(1)}")
-            if not arr:
-                continue
-            have = {(p.get("n"), p.get("addr")) for p in data.get("places", [])}
-            for p in arr:
-                if p.get("g") in ("clinic", "pharm") and (p.get("n"), p.get("addr")) not in have:
-                    data.setdefault("places", []).append(p)
+            for arr in _extract_arrays(js, f"window.{vm.group(1)}"):
+                for p in arr:
+                    if not isinstance(p, dict):
+                        continue
+                    key = (p.get("n"), p.get("addr"))
+                    if p.get("g") in ("clinic", "pharm") and key not in have:
+                        have.add(key)
+                        data.setdefault("places", []).append(p)
     return data
-
 
 def site_info(repo: Path, data: dict) -> dict:
     src = (repo / "index.html").read_text(encoding="utf-8")
@@ -386,6 +516,9 @@ class Site:
         self.brands = [b for b in (deals.get("brands") or []) if isinstance(b, dict)]
         self.deals_updated = deals.get("updated") or self.updated
         self.bus = self.data.get("bus")
+        if not has_bus(self.bus):
+            # DATA.bus 가 비어 있으면 `BUS`(버스 자료 별도 묶음)로 대신한다(김제·제주 등)
+            self.bus = self.data.get("BUS") or self.bus
         self.routes_json = load_routes_json(repo)
         self.tabs = self._tab_counts()
         self.dong_of = {}
